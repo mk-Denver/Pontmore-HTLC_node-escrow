@@ -1,12 +1,12 @@
 # Pontmore HTLC Escrow — Implementation Guide
 
-**Building the Pontmore-compatible Lightning hold-invoice escrow described by [`README.md`](../README.md).**
+**Building the Pontmore-compatible LDK Lightning hold-invoice escrow described by [`README.md`](../README.md).**
 
 This guide describes the implementation of this repository's node-controlled **Lightning hold-invoice escrow** for Pontmore peer-to-peer Bitcoin/fiat swaps. Read [`README.md`](../README.md) first for the project overview, custody model, protocol stack, architecture, and limitations. This document expands the implementation details and must remain consistent with that README.
 
-This project is **not** an agent-controlled hold-invoice construction and must not be documented or advertised as a trustless escrow. The escrow operator controls the Lightning node and the settlement capability. Neither trading participant receives the escrow preimage or direct access to the node's settlement credentials.
+This project is **not** an agent-controlled hold-invoice construction and must not be documented or advertised as a trustless escrow. The escrow operator controls the LDK node and the preimage. Neither trading participant nor the resolver receives the escrow preimage or direct access to the node's settlement credentials. A signed resolver decision does not force the LDK node to claim or fail.
 
-The implementation is experimental and depends on proving that the selected LDK version supports the required incoming hold-invoice lifecycle.
+The implementation is experimental and depends on proving the LDK hold-invoice lifecycle in [`LDK_HOLD_INVOICE_FEASIBILITY.md`](LDK_HOLD_INVOICE_FEASIBILITY.md).
 
 > **Protocol source of truth:** The canonical [Pontmore protocol repository](https://github.com/pontmore/protocol) and the exact specification versions pinned by a coordination are authoritative. This repository's [`README.md`](../README.md) describes the intended implementation and custody boundary; it does not replace the Pontmore specifications.
 
@@ -27,41 +27,43 @@ The term “node-controlled” describes the trust boundary: the escrow operator
 
 The intended lifecycle is:
 
-1. The escrow service creates or arranges a Lightning hold invoice.
-2. The service securely retains the settlement capability required by the selected construction.
-3. The customer pays the funding invoice.
-4. The LDK node reports the actual incoming payment and HTLC state.
+1. The daemon generates a preimage, stores it encrypted, and registers only the payment hash with LDK.
+2. LDK returns a hold invoice through `receive_for_hash` or `create_inbound_payment_for_hash`. The node does not auto-claim.
+3. The Bitcoin provider pays the funding invoice. Under `pontmore/swap@1`, that provider is the agent for `fiat_to_btc` and the customer for `btc_to_fiat`.
+4. LDK emits `PaymentClaimable` with the held amount and `claim_deadline`.
 5. A valid Pontmore authorization permits settlement or refund according to the pinned profile and service schema.
-6. The daemon invokes the supported Lightning operation.
+6. The daemon claims with the preimage or fails the held payment.
 7. The daemon reconciles the external result before publishing a final coordination action.
 
 A service-controlled preimage is a secret. It MUST NOT be published to Nostr, sent to trading participants, or included in public evidence.
 
 For the project-level description of this boundary, see [`README.md`, section 2 — Custody model](../README.md#2-custody-model).
 
+[`IMPL_GUIDE_LIGHTNING_HOLD_INVOICE.md`](IMPL_GUIDE_LIGHTNING_HOLD_INVOICE.md) describes a separate agent-controlled construction. It is not this implementation.
+
 ---
 
 ## 2. Architecture and responsibilities
 
 ```text
-Customer                         Agent
+Bitcoin provider                 Bitcoin recipient
    │                               │
    │ Pays hold invoice             │ Provides payout invoice
    ▼                               ▼
 ┌───────────────────────────────────────────┐
 │          Pontmore Escrow Daemon           │
 │                                           │
-│  Authorization · State validation         │
+│  Encrypted preimage · Authorization       │
 │  Durable execution · Recovery             │
 │  Payment reconciliation                   │
 └─────────────────────┬─────────────────────┘
                       │
                       ▼
 ┌───────────────────────────────────────────┐
-│             LDK-based Node                │
+│             LDK / ldk-node                │
 │                                           │
-│  Hold invoice · HTLC lifecycle             │
-│  Channel and chain monitoring             │
+│  receive_for_hash · PaymentClaimable      │
+│  claim · fail · payout tracking           │
 └─────────────────────┬─────────────────────┘
                       │
                       ▼
@@ -77,7 +79,7 @@ Nostr coordination:
 
 | Component | Responsibility |
 | --- | --- |
-| LDK node | Creates or supports the hold-invoice construction, observes payment/HTLC state, and performs supported claim/failure operations. |
+| LDK node | Registers the daemon's payment hash, holds the inbound payment, emits `PaymentClaimable`, and claims or fails only when the daemon requests it. |
 | Escrow daemon | Enforces service authorization, persists execution intent, invokes permitted Lightning operations, and reconciles outcomes. |
 | Authorization engine | Validates signatures, role bindings, profile state, deadlines, commitments, predecessor linkage, and economic authorization. |
 | Coordination validator | Validates PIP-02 v2 roots and linked actions and detects forks or invalid chains. |
@@ -232,37 +234,50 @@ If two valid actions reference the same predecessor, retain both as evidence of 
 
 ### 7.1 Feasibility gate
 
-Before building the production service, prove on Bitcoin regtest that the exact pinned LDK implementation can:
+Before building the production service, complete [`LDK_HOLD_INVOICE_FEASIBILITY.md`](LDK_HOLD_INVOICE_FEASIBILITY.md) on Bitcoin regtest against the exact pinned LDK or `ldk-node` version.
 
-* create or support the required incoming hold invoice;
-* keep the incoming payment pending until application authorization;
-* retain the settlement capability securely;
-* claim the payment only after valid authorization;
-* fail or cancel the held payment when permitted;
-* recover payment state after restart;
-* handle HTLC expiry and CLTV constraints;
-* reconcile ambiguous operation results without duplicate execution.
+The proof MUST cover hold, delayed claim, fail, `claim_deadline`, restart, MPP or full-amount claimability, ambiguous claim/fail results, and payout-pending recovery.
 
-A normal invoice API or generic inbound-payment callback is not sufficient evidence of hold-invoice support.
+`receive`, which auto-claims, is not a hold invoice. A generic inbound-payment callback is not sufficient evidence of hold-invoice support.
 
-### 7.2 Funding
+### 7.2 LDK hold-invoice APIs
 
-1. Generate the preimage using a cryptographically secure random source when required by the construction.
+Pin the exact `ldk-node` or LDK version and use the APIs that version exposes.
+
+On `ldk-node`:
+
+* enable `Config::manually_handle_unknown_bolt11_payments`;
+* create the invoice with `receive_for_hash`, or with `receive_for_hash_with_min_final_cltv_expiry_delta` when the hold window needs a longer final CLTV;
+* handle `PaymentClaimable`, including `claimable_amount_msat` and `claim_deadline`;
+* claim with the version's manual claim API, currently documented as `claim_for_hash` or `claim_for_id`;
+* fail with the version's fail API, currently documented as `fail_for_hash` or `fail_for_id`.
+
+On lower-level LDK:
+
+* register the hash with `create_inbound_payment_for_hash`;
+* delay `claim_funds` until authorization;
+* fail with `fail_htlc_backwards`.
+
+LDK never claims on its own. Never reuse a payment hash. Do not copy LND `addholdinvoice`, `settleinvoice`, or `cancelinvoice` commands into an LDK implementation and assume equivalent semantics.
+
+### 7.3 Funding
+
+1. Generate the preimage using a cryptographically secure random source.
 2. Compute the payment hash.
-3. Create the hold invoice through the supported LDK/backend API.
-4. Persist the invoice reference, hash, amount, expiry, and encrypted preimage where applicable.
-5. Deliver the invoice privately to the customer.
-6. Observe payment and HTLC state from the node.
-7. Verify amount, payment hash, completion condition, and any multipart policy.
-8. Publish `core/secure` only after the profile/service-defined Bitcoin security condition is satisfied.
+3. Register the hash with LDK and create the hold invoice.
+4. Persist the invoice reference, hash, amount, expiry, CLTV settings, `claim_deadline` once known, and encrypted preimage.
+5. Deliver the invoice privately to the Bitcoin provider.
+6. Observe `PaymentClaimable` from the node.
+7. Verify amount, payment hash, claimable state, and any multipart policy.
+8. Publish `core/secure` only after the inbound hold is claimable for the agreed amount and hash.
 
 Invoice creation, delivery, or partial payment observation does not prove that the escrow is secured.
 
-### 7.3 Claim and failure
+### 7.4 Claim and failure
 
 The daemon MUST persist an idempotent execution intent before invoking a claim or failure operation. It MUST reconcile the actual node state before retrying after a timeout or process failure.
 
-The exact API is backend-specific. Do not copy LND commands into an LDK implementation and assume equivalent semantics.
+Claiming requires the stored preimage. Failing returns the held funds to the payer if the payment is still claimable. Before `claim_deadline`, the daemon MUST claim or fail. LDK will fail the payment near expiry to protect the channel. That external failure is not by itself a Pontmore refund authorization.
 
 ---
 
@@ -278,12 +293,12 @@ For `pontmore/swap@1`:
 4. The fiat receiver publishes `core/authorize_settlement`.
 5. The daemon validates the action chain, signer, profile state, deadline, and service authorization.
 6. The daemon persists an idempotent execution intent.
-7. The escrow authority claims/settles the held Lightning payment through the supported API.
-8. The daemon reconciles the incoming result.
-9. The daemon attempts the Agent payout as a separate operation.
+7. The daemon claims the held Lightning payment with the stored preimage through the pinned LDK claim API.
+8. The daemon reconciles the incoming claimed result.
+9. The daemon pays the Bitcoin recipient's invoice as a separate operation.
 10. The escrow authority publishes `core/settle` only after the final outcome satisfies the accepted service schema.
 
-A successful incoming claim does not prove that the Agent received the payout. The daemon must expose and persist an independent payout-pending state where necessary.
+A successful incoming claim does not prove that the recipient received the payout. The daemon must expose and persist an independent payout-pending state where necessary. If claim succeeds and payout remains pending, the daemon MUST NOT publish `core/settle`.
 
 ### 8.2 Refund
 
@@ -335,7 +350,7 @@ Keep these clocks and conditions separate:
 * descriptor selection expiry;
 * root acceptance expiry;
 * funding invoice validity;
-* actual accepted HTLC expiry and CLTV constraints;
+* actual accepted HTLC `claim_deadline` and CLTV constraints;
 * `fiat_pay_by`;
 * `fiat_confirm_by`;
 * dispute and service-resolution deadlines;
@@ -343,7 +358,7 @@ Keep these clocks and conditions separate:
 
 Wall-clock timestamps and block-height/CLTV values are different units and MUST NOT be compared directly.
 
-The service schema must ensure that any permitted resolution window fits within the actual hold-invoice and HTLC constraints. A dispute cannot safely remain open beyond the point at which the held payment must fail or be recovered.
+The service schema must ensure that any permitted resolution window fits within the actual hold-invoice `claim_deadline`, including a safety margin for claim or fail. A dispute cannot safely remain open beyond the point at which the held payment must fail or be recovered. Wall-clock swap deadlines and block-height claim deadlines MUST stay separate.
 
 Recovery invariants:
 
@@ -370,8 +385,8 @@ Persist at least:
 * pinned PIP-02/profile versions;
 * terms, commitments, quotes, and deadlines;
 * funding invoice reference and payment hash;
-* encrypted preimage where required;
-* actual HTLC expiry information;
+* encrypted preimage;
+* actual HTLC `claim_deadline` and claimable amount;
 * current validated action-chain tip and derived state;
 * authorization event and effect;
 * incoming payment state;
@@ -429,7 +444,7 @@ Test valid and invalid Agent definitions, descriptors, roots, signatures, commit
 
 ### Hold-invoice tests
 
-On regtest, prove pending funding, correct payment-hash/preimage behavior, authorized claim, permitted failure, HTLC expiry, restart recovery, ambiguous-result reconciliation, and safe handling of partial or multipart funding.
+On regtest, complete every check in [`LDK_HOLD_INVOICE_FEASIBILITY.md`](LDK_HOLD_INVOICE_FEASIBILITY.md): hold, delayed claim, fail, `claim_deadline`, restart, MPP or full-amount claimability, ambiguous-result reconciliation, payout-pending recovery, and payment-hash reuse rejection.
 
 ### Execution tests
 
@@ -452,8 +467,8 @@ Do not use real-value trades until the implementation has:
 ## 14. Implementation milestones
 
 1. **Read and align with README:** Confirm the implementation remains a node-controlled Lightning hold-invoice escrow as described in [`README.md`](../README.md).
-2. **LDK feasibility:** Demonstrate the held-payment lifecycle on regtest.
-3. **Lightning adapter:** Implement invoice creation, payment observation, claim/failure, payout tracking, and reconciliation.
+2. **LDK feasibility:** Demonstrate the held-payment lifecycle on regtest using [`LDK_HOLD_INVOICE_FEASIBILITY.md`](LDK_HOLD_INVOICE_FEASIBILITY.md).
+3. **Lightning adapter:** Implement `receive_for_hash` invoice creation, `PaymentClaimable` observation, claim/fail, payout tracking, and reconciliation.
 4. **PIP-02 v2 validator:** Validate signatures, root binding, action linkage, authority, commitments, forks, expiry, and kernel invariants.
 5. **PIP-01 descriptor/schema:** Publish the `lightning_hold_invoice` descriptor and actual versioned service schema.
 6. **Swap profile integration:** Implement `pontmore/swap@1` terms, roles, actions, deadlines, disputes, and authorization gates.
