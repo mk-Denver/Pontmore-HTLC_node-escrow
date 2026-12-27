@@ -1,31 +1,35 @@
-# Pontmore Lightning Hold-Invoice Escrow — Implementation Guide (Alternative)
+# Pontmore Agent-Controlled Hold-Invoice Escrow — Separate Construction
 
-**Non-custodial, agent-owned preimage, P2P Lightning HTLC with arbiter dispute-only fallback.**
+**This is not the target design of this repository.**
 
-This is the **alternative** implementation guide for the canonical PIP-01 `lightning_hold_invoice` escrow subtype. Unlike the primary `custodial_escrow` guide in `IMPL_GUIDE.md`, this construction places the hold invoice and its preimage under the **agent's** control. The escrow operator takes no custody of funds, holds no preimage, and cannot settle or cancel the HTLC. Dispute resolution is cooperative: the arbiter publishes signed Nostr decisions, and the agent is expected to honor them by calling `settle` or `cancelinvoice` on its own node.
+The repository default is the operator-controlled LDK hold invoice in [`README.md`](../README.md) and [`IMPL_GUIDE.md`](IMPL_GUIDE.md). That design advertises PIP-01 `lightning_hold_invoice`, keeps the preimage on the escrow operator, and treats the operator as trusted.
 
-Use this subtype only when the agent is trusted to honor arbiter decisions or when off-chain reputation, slashing, or future PTLC enforcement makes defection unprofitable. For operator-enforced outcomes, use the `custodial_escrow` construction instead.
+This document describes a different, agent-controlled construction. The agent owns the hold invoice and the preimage. The escrow operator takes no custody of funds, holds no preimage, and cannot settle or cancel the HTLC. Dispute resolution is cooperative: the resolver publishes a signed Nostr decision, and the agent is expected to honor it on its own node.
+
+Use this subtype only when the agent is trusted to honor resolver decisions or when off-chain reputation makes defection unprofitable. It must not be advertised as the default `lightning_hold_invoice` implementation of this repository. This guide is also stale against current Pontmore: it still cites PIP-02 version 1, PIP-03, and event kinds that PIP-02 v2 does not define. Do not implement from this document without rewriting it against PIP-02 v2 and `pontmore/swap@1`.
 
 ---
 
 ## When to use this subtype
 
-| Property | `lightning_hold_invoice` (this guide) | `custodial_escrow` (primary guide) |
-|----------|--------------------------------------|------------------------------------|
+| Property | Agent-controlled hold invoice (this guide) | Operator-controlled LDK hold invoice (this repository) |
+|----------|--------------------------------------------|--------------------------------------------------------|
 | Preimage owner | Agent | Operator |
-| Hold-invoice node | Agent's LND/CLN | Operator's LND |
+| Hold-invoice node | Agent's node | Operator's LDK node |
 | Operator custody | None | Full |
-| Dispute enforcement | Cooperative only | Cryptographic against both parties |
-| Agent defection risk | Yes — agent can ignore arbiter | No |
+| Dispute enforcement | Cooperative only | Operator execution of an authorized decision |
+| Agent defection risk | Yes — agent can ignore the resolver | The operator can still claim or fail outside policy |
 | Operator trust required | No | Yes |
-| Failure mode | Agent keeps funds until CLTV | Operator compromise/insolvency |
+| Failure mode | Agent keeps funds until CLTV | Operator compromise, insolvency, or claim-deadline expiry |
+
+Neither construction is cryptographically enforced arbitration. A Nostr signature authenticates a decision. It does not force a Lightning node to obey.
 
 This subtype is appropriate when:
 
 - the agent is a long-lived, reputationally-bound participant
 - the dispute window fits comfortably inside the HTLC CLTV window
 - off-chain accountability (marketplace bans, slashing, attestations) is sufficient deterrence
-- the deployment cannot or will not run an operator LND node with custody
+- the deployment cannot or will not run an operator LDK node with custody
 
 ---
 
@@ -533,8 +537,9 @@ A scripted runner that:
 pontmore/
 ├── README.md
 ├── docs/
-│   ├── IMPL_GUIDE.md                       ← primary: custodial_escrow (operator-controlled)
-│   └── IMPL_GUIDE_LIGHTNING_HOLD_INVOICE.md ← this file: lightning_hold_invoice (agent-controlled)
+│   ├── IMPL_GUIDE.md                       ← primary: operator-controlled LDK hold invoice
+│   ├── LDK_HOLD_INVOICE_FEASIBILITY.md
+│   └── IMPL_GUIDE_LIGHTNING_HOLD_INVOICE.md ← this file: agent-controlled construction
 ├── src/
 │   ├── nostr/              ← Nostr identity, event signing, NIP-44, Gift Wrap
 │   ├── swap/               ← PIP-02 request and append-only state history
